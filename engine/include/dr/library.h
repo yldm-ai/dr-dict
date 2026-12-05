@@ -1,6 +1,7 @@
 #pragma once
 #include "dr/chinese.h"
 #include "dr/dictionary.h"
+#include "dr/recent_cache.h"
 #include <map>
 #include <mutex>
 #include <optional>
@@ -11,6 +12,9 @@ struct Resource
 {
     std::string mime;
     std::string data;
+    // From the dictionary's own archive (.mdd), which only changes when it is indexed again; a
+    // file beside the dictionary may be edited at any time.
+    bool archived = false;
 };
 
 // Owns the user's dictionary list, settings, history and the shared headword index.
@@ -69,7 +73,21 @@ class Library
 
     // `scope` limits a search to these dictionary ids (still only enabled ones); empty means all.
     Json suggest(const std::string &query, size_t limit, const std::vector<std::string> &scope = {});
+    // The last `recent_lookups` lookups (and the article pages shown for them) are kept in memory,
+    // shared by every window; changing the dictionaries, their index or the Chinese variant
+    // settings forgets them.
     Json lookup(const std::string &word, const std::vector<std::string> &scope = {});
+    /**
+     * A lookup or article page already in memory, without touching the disk, so the UI thread can
+     * answer it at once. nullopt means it has to be computed (lookup / article_page).
+     */
+    std::optional<Json> cached_lookup(const std::string &word, const std::vector<std::string> &scope = {});
+    std::optional<std::string> cached_article_page(const std::string &id, const std::string &word,
+                                                   const std::string &theme, const std::string &script = "",
+                                                   const std::string &variant = "");
+    /** Loads what the first lookup would otherwise wait for: OpenCC and the enabled dictionaries. */
+    void warm_up();
+    static constexpr size_t recent_lookups = 100;
     // Complete HTML documents rendered inside the per-dictionary article frames.
     /**
      * `script`: "" as written, "s" simplified or "t" traditional (OpenCC, text only). `variant` is
@@ -113,12 +131,42 @@ class Library
     std::vector<std::string> articles(const std::string &id, const std::string &word,
                                       size_t limit = static_cast<size_t>(-1));
 
+    // Cache keys: everything a lookup / an article page depends on besides the index itself.
+    std::string lookup_key(const Json &settings, const std::string &word, const std::vector<std::string> &scope);
+    std::string page_key(const Json &settings, const std::string &id, const std::string &word,
+                         const std::string &theme, const std::string &script, const std::string &variant);
+    // Forgets cached lookups and pages (and resources with `resources`) after the data changed.
+    void forget_cached(bool resources);
+    void store_settings(const Json &settings); // writes settings.json; mutex_ held
+
+    // A JSON file read once and kept while its size and modification time stay the same, so
+    // repeated reads cost a stat, and a change made by another process is still picked up.
+    struct FileStamp
+    {
+        int64_t time = 0;
+        uintmax_t size = 0;
+        bool operator==(const FileStamp &) const = default;
+    };
+    static std::optional<FileStamp> stamp(const fs::path &file);
+
     fs::path root_;
     std::mutex mutex_;    // dictionaries.json, settings, history and the open cache
     std::mutex db_mutex_; // the shared read connection
     sqlite3 *db_ = nullptr;
     std::map<std::string, std::shared_ptr<Dictionary>> open_;
     std::shared_ptr<ChineseVariants> chinese_;
+    // Under mutex_: the parsed settings.json (normalised) and dictionaries.json, with their stamps.
+    std::optional<Json> settings_;
+    std::optional<FileStamp> settings_stamp_;
+    std::optional<Json> entries_;
+    std::optional<FileStamp> entries_stamp_;
+    RecentCache<Json> lookups_{recent_lookups};
+    // Pages for those lookups (a word has a page per dictionary), bounded by size: some are large.
+    RecentCache<std::string> pages_{recent_lookups * 8, 96u << 20,
+                                    [](const std::string &page) { return page.size(); }};
+    // Style sheets, scripts, fonts and images from .mdd archives, shared by the articles.
+    RecentCache<Resource> resources_{2048, 64u << 20,
+                                     [](const Resource &r) { return r.data.size() + r.mime.size(); }};
 };
 
 std::string mime_type(const fs::path &path);

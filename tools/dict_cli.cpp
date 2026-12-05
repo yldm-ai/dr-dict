@@ -1,6 +1,7 @@
 // Command-line access to the engine for validating real dictionaries outside the GUI.
 //   dr-dict-cli <data-dir> add <file-or-folder>...
 //   dr-dict-cli <data-dir> list | folders | rescan | remove <dict-id> | suggest <prefix> | lookup <word>
+//   dr-dict-cli <data-dir> bench <rounds> <word>...   (lookup, article pages and their resources, timed)
 //   dr-dict-cli <data-dir> variants <chinese-word> [t|tw|twp|hk|all]
 //   dr-dict-cli <data-dir> article <dict-id> <word> | resource <dict-id> <path> [save-as]
 //   dr-dict-cli <data-dir> wiki <en|zh> <saved-parse-reply.json> [save-as.html]
@@ -8,7 +9,9 @@
 #include "dr/online.h"
 #include "dr/text.h"
 #include <chrono>
+#include <cstring>
 #include <iostream>
+#include <set>
 #include <windows.h>
 using namespace dr;
 int wmain(int argc, wchar_t **argv)
@@ -57,6 +60,51 @@ int wmain(int argc, wchar_t **argv)
             std::cout << library.suggest(arg(3), 20).dump(2) << "\n";
         else if (command == "lookup")
             std::cout << library.lookup(arg(3)).dump(2) << "\n";
+        else if (command == "bench")
+        {
+            // What a lookup in the window costs once the process is warm: the lookup itself, then
+            // every hit's article frame, repeated over several rounds. bench <rounds> <word>...
+            const int rounds = std::max(1, std::stoi(arg(3)));
+            using clock = std::chrono::steady_clock;
+            auto ms = [](clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
+            for (int round = 1; round <= rounds; ++round)
+                for (int i = 4; i < argc; ++i)
+                {
+                    const auto word = arg(i);
+                    auto t0 = clock::now();
+                    auto found = library.lookup(word);
+                    auto t1 = clock::now();
+                    size_t bytes = 0;
+                    std::vector<std::pair<std::string, std::string>> pages;
+                    for (auto &hit : found["results"])
+                    {
+                        pages.emplace_back(hit["id"], library.article_page(hit["id"], found.value("word", word), "light"));
+                        bytes += pages.back().second.size();
+                    }
+                    auto t2 = clock::now();
+                    // Relative src/href values: what the frame then asks the resource handler for.
+                    size_t resources = 0, resource_bytes = 0;
+                    for (auto &[id, page] : pages)
+                    {
+                        std::set<std::string> seen;
+                        for (const char *attribute : {"src=\"", "href=\""})
+                            for (size_t at = page.find(attribute); at != std::string::npos; at = page.find(attribute, at + 1))
+                            {
+                                auto start = at + std::strlen(attribute);
+                                auto value = page.substr(start, page.find('"', start) - start);
+                                if (value.empty() || value.find(':') != std::string::npos || value[0] == '#' ||
+                                    !seen.insert(value).second)
+                                    continue;
+                                if (auto r = library.resource(id, value))
+                                    ++resources, resource_bytes += r->data.size();
+                            }
+                    }
+                    auto t3 = clock::now();
+                    std::printf("round %d %-8s lookup %6.2f ms  articles(%zu) %7.2f ms %8zu B  resources(%zu) %8.2f ms %9zu B\n",
+                                round, word.c_str(), ms(t1 - t0), found["results"].size(), ms(t2 - t1), bytes,
+                                resources, ms(t3 - t2), resource_bytes);
+                }
+        }
         else if (command == "variants")
         {
             // Other writings of a Chinese word, independent of the saved settings.

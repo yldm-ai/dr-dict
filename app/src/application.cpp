@@ -332,6 +332,26 @@ void Application::reply_error(WebView &to, const Json &id, const std::string &er
 {
     window_.post([&to, id, error] { to.send({{"id", id}, {"error", error}}); });
 }
+void Application::answer_lookup(WebView &from, const Json &id, const Json &params, Json result)
+{
+    const bool remember = !result["results"].empty() && params.value("remember", true);
+    const auto word = result.value("word", std::string());
+    reply(from, id, std::move(result));
+    if (!remember)
+        return;
+    // The history is a file write: after the answer, not before it. Lookups in either window land
+    // in the main window's recent list.
+    queries_.enqueue([this, word] {
+        try
+        {
+            auto history = library_.remember(word);
+            window_.post([this, history] { webview_.send({{"event", "history"}, {"history", history}}); });
+        }
+        catch (const std::exception &)
+        {
+        }
+    });
+}
 
 void Application::apply_settings(const Json &s)
 {
@@ -727,6 +747,8 @@ void Application::import(const Json &id, std::vector<fs::path> paths, bool resca
             // An empty path list with `rescan` scans the remembered folders again.
             auto result = rescan ? library_.rescan(progress) : library_.add(paths, progress);
             window_.post([this, result] {
+                // A restored dictionary's archive may differ from what the browser cached.
+                webview_.clear_cache();
                 auto event = result;
                 event["event"] = "import-done";
                 webview_.send(event);
@@ -938,6 +960,14 @@ void Application::receive(const Json &request, WebView &from)
         from.send({{"id", id}, {"error", e.what()}});
         return;
     }
+    // A word looked up recently (in either window) is answered at once, without queueing behind
+    // suggestions and article frames on the workers.
+    if (method == "lookup" && params.contains("word") && params["word"].is_string())
+        if (auto cached = library_.cached_lookup(params["word"].get<std::string>(), scope_of(params)))
+        {
+            answer_lookup(from, id, params, std::move(*cached));
+            return;
+        }
     const bool writes_index = method == "dict.remove" || method == "dict.reindex" || method == "dict.restore";
     auto &worker = writes_index ? imports_ : queries_;
     worker.enqueue([this, &from, id, method, params] {
@@ -969,17 +999,8 @@ void Application::receive(const Json &request, WebView &from)
                                           std::min<size_t>(params.value("limit", 60), 200), scope_of(params));
             else if (method == "lookup")
             {
-                auto word = params.at("word").get<std::string>();
-                result = library_.lookup(word, scope_of(params));
-                if (!result["results"].empty() && params.value("remember", true))
-                {
-                    result["history"] = library_.remember(result.value("word", word));
-                    // A lookup in the popup also lands in the main window's recent list.
-                    if (&from == &popup_view_)
-                        window_.post([this, history = result["history"]] {
-                            webview_.send({{"event", "history"}, {"history", history}});
-                        });
-                }
+                answer_lookup(from, id, params, library_.lookup(params.at("word").get<std::string>(), scope_of(params)));
+                return;
             }
             else if (method == "history.clear")
                 result = library_.clear_history();
@@ -1025,6 +1046,8 @@ void Application::receive(const Json &request, WebView &from)
                 };
                 result = method == "dict.reindex" ? library_.reindex(dict_id, progress)
                                                   : library_.restore(dict_id, progress);
+                // The browser keeps archive resources for a while; the archive may have changed.
+                window_.post([this] { webview_.clear_cache(); });
             }
             else if (method == "dict.forget")
                 result = library_.forget(params.at("id").get<std::string>());
@@ -1049,22 +1072,35 @@ void Application::resource(const std::wstring &wide_uri, std::function<void(Reso
 {
     auto uri = narrow(wide_uri);
     const std::string origin = narrow(dict_origin);
+    if (uri.size() < origin.size())
+        return window_.post([respond = std::move(respond)] { respond({}); });
+    auto rest = uri.substr(origin.size());
+    auto slash = rest.find('/');
+    auto id = rest.substr(0, slash);
+    auto path = slash == std::string::npos ? std::string() : rest.substr(slash + 1);
+    auto query_at = path.find('?');
+    auto query = query_parameters(query_at == std::string::npos ? "" : std::string_view(path).substr(query_at + 1));
+    auto route = path.substr(0, query_at);
+    auto theme = query.count("theme") ? query["theme"] : std::string("light");
+    if (theme != "dark" && theme != "light")
+        theme = "light";
+    // A page shown recently (in either window) is answered from memory right away. Answered on a
+    // later turn of the message loop rather than inside the WebView's event handler.
+    if (route == "@article" && !id.starts_with("@"))
+        if (auto page = library_.cached_article_page(id, query["word"], theme, query["script"], query["variant"]))
+        {
+            window_.post([respond = std::move(respond), page = std::move(*page)]() mutable {
+                respond({200, "text/html; charset=utf-8", std::move(page)});
+            });
+            return;
+        }
     // Wiktionary frames (/@wiki-<site>/@article?word=…) may have to fetch the page first.
-    const bool wiki = uri.compare(origin.size(), 6, "@wiki-") == 0;
-    (wiki ? online_ : queries_).enqueue([this, uri, origin, respond = std::move(respond)] {
+    const bool wiki = id.starts_with("@wiki-");
+    (wiki ? online_ : queries_).enqueue([this, id, path, route, theme, query = std::move(query),
+                                         respond = std::move(respond)]() mutable {
         ResourceReply reply;
         try
         {
-            auto rest = uri.substr(origin.size());
-            auto slash = rest.find('/');
-            auto id = rest.substr(0, slash);
-            auto path = slash == std::string::npos ? std::string() : rest.substr(slash + 1);
-            auto query_at = path.find('?');
-            auto query = query_parameters(query_at == std::string::npos ? "" : std::string_view(path).substr(query_at + 1));
-            auto route = path.substr(0, query_at);
-            auto theme = query.count("theme") ? query["theme"] : std::string("light");
-            if (theme != "dark" && theme != "light")
-                theme = "light";
             if (id.starts_with("@wiki-"))
             {
                 const auto *site = find_wiki_site(id.substr(6));
@@ -1098,7 +1134,12 @@ void Application::resource(const std::wstring &wide_uri, std::function<void(Reso
                     reply = {200, icon->mime, std::move(icon->data)};
             }
             else if (auto found = library_.resource(id, path))
+            {
                 reply = {200, found->mime, std::move(found->data)};
+                // Archive resources change only with a new index (the browser cache is cleared
+                // then), so the browser may keep them; files beside the dictionary may be edited.
+                reply.cacheable = found->archived;
+            }
         }
         catch (const std::exception &e)
         {
@@ -1178,6 +1219,17 @@ int Application::run(HINSTANCE instance)
     };
     webview_.resize(window_.content_bounds());
     webview_.create(window_.handle(), assets_, library_.root());
+    // Load OpenCC and open the enabled dictionaries while the window starts, on the import worker
+    // (idle now), so the first lookup does not wait for them.
+    imports_.enqueue([this] {
+        try
+        {
+            library_.warm_up();
+        }
+        catch (const std::exception &)
+        {
+        }
+    });
     // The popup is created hidden at start-up, so its WebView is ready (and the host TOPMOST)
     // before the first Ctrl+C+C.
     create_popup(instance, settings);

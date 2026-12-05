@@ -428,6 +428,34 @@ int main()
 
     agent_checks();
 
+    // The circular queue behind the lookup / page caches.
+    {
+        RecentCache<std::string> ring(3);
+        for (auto key : {"a", "b", "c", "d"})
+            ring.put(key, std::string(key) + "!", ring.generation());
+        CHECK(!ring.get("a") && ring.get("b") == "b!" && ring.get("d") == "d!" && ring.size() == 3);
+        ring.get("b"); // reading does not keep it longer: the next one still replaces it
+        ring.put("e", "e!", ring.generation());
+        CHECK(!ring.get("b") && ring.get("c") && ring.get("e"));
+        ring.put("c", "C", ring.generation()); // replaced in place
+        CHECK(ring.get("c") == "C" && ring.size() == 3);
+        // A value computed before clear() is dropped.
+        auto old = ring.generation();
+        ring.clear();
+        ring.put("f", "f!", old);
+        CHECK(!ring.get("f") && ring.size() == 0);
+
+        RecentCache<std::string> sized(10, 10, [](const std::string &s) { return s.size(); });
+        sized.put("x", "1234", sized.generation());
+        sized.put("y", "1234", sized.generation());
+        sized.put("z", "1234", sized.generation()); // 12 bytes: the oldest goes
+        CHECK(!sized.get("x") && sized.get("y") && sized.get("z") && sized.bytes() == 8);
+        sized.put("big", std::string(11, 'b'), sized.generation()); // larger than the budget
+        CHECK(!sized.get("big") && sized.get("y"));
+        sized.put("w", "123456789", sized.generation());
+        CHECK(sized.get("w") && !sized.get("y") && !sized.get("z") && sized.bytes() == 9);
+    }
+
     // Online sources, with a fake network.
     CHECK(md5_hex("") == "d41d8cd98f00b204e9800998ecf8427e");
     CHECK(md5_hex("abc") == "900150983cd24fb0d6963f7d28e17f72");
@@ -795,6 +823,37 @@ int main()
         CHECK(!library.resource(mdx_id, "_take#_gbs_1.mp3"));
         auto pic = library.resource(sd_id, "pic.png");
         CHECK(pic && pic->data == "IMG");
+
+        // Recent lookups, pages and resources are answered from memory, and forgotten when what
+        // they were computed from changes.
+        CHECK(css->archived && !pic->archived);
+        auto cached = library.cached_lookup(" APPLE ");
+        CHECK(cached && (*cached)["results"].size() == 1);
+        CHECK(library.cached_lookup("apple", {sd_id}).has_value()); // looked up with this scope above
+        CHECK(!library.cached_lookup("cherry"));
+        CHECK(library.cached_article_page(mdx_id, "pomme", "light") == page);
+        CHECK(!library.cached_article_page(mdx_id, "pomme", "dark"));
+        CHECK(!library.cached_article_page(mdx_id, "pomme", "light", "t"));
+        // A file beside the dictionary is served as edited, not as first read.
+        write_file(dicts / "sd" / "res" / "pic.png", "IMAGE2");
+        CHECK(library.resource(sd_id, "pic.png")->data == "IMAGE2");
+        library.update(mdx_id, {{"name", "Renamed"}});
+        CHECK(!library.cached_lookup("apple") && !library.cached_article_page(mdx_id, "pomme", "light"));
+        CHECK(library.lookup("apple")["results"][0]["name"] == "Renamed");
+        library.lookup("hello apple");
+        library.reorder(Json::array({sd_id, mdx_id}));
+        CHECK(!library.cached_lookup("hello apple"));
+        library.reorder(Json::array({mdx_id, sd_id}));
+        // dictionaries.json changed by another process (same data folder) is noticed as well.
+        {
+            auto saved = Json::parse(read_file(root / "data" / "dictionaries.json"));
+            for (auto &d : saved["dictionaries"])
+                if (d["id"] == mdx_id)
+                    d["name"] = "Edited elsewhere";
+            write_file(root / "data" / "dictionaries.json", saved.dump(4));
+        }
+        CHECK(library.lookup("apple")["results"][0]["name"] == "Edited elsewhere");
+        library.update(mdx_id, {{"name", "Demo & Test"}});
 
         library.update(mdx_id, {{"enabled", false}});
         CHECK(library.lookup("apple")["results"].empty());

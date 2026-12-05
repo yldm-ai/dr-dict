@@ -46,6 +46,17 @@ void WebView::focus()
     if (controller_)
         controller_->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
 }
+void WebView::clear_cache()
+{
+    ComPtr<ICoreWebView2_13> view;
+    ComPtr<ICoreWebView2Profile> profile;
+    ComPtr<ICoreWebView2Profile2> profile2;
+    if (!view_ || FAILED(view_.As(&view)) || FAILED(view->get_Profile(&profile)) || FAILED(profile.As(&profile2)))
+        return;
+    profile2->ClearBrowsingData(
+        COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE,
+        Callback<ICoreWebView2ClearBrowsingDataCompletedHandler>([](HRESULT) -> HRESULT { return S_OK; }).Get());
+}
 void WebView::set_visible(bool visible)
 {
     if (controller_)
@@ -290,8 +301,11 @@ void WebView::configure(const fs::path &web_root)
                     ComPtr<IStream> stream;
                     stream.Attach(SHCreateMemStream(reinterpret_cast<const BYTE *>(reply.body.data()),
                                                     static_cast<UINT>(reply.body.size())));
-                    std::wstring headers = L"Content-Type: " + widen(reply.mime) +
-                                           L"\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *";
+                    // Kept resources are not requested again for a day; clear_cache() drops them
+                    // sooner when a dictionary is indexed again.
+                    std::wstring headers = L"Content-Type: " + widen(reply.mime) + L"\r\nCache-Control: " +
+                                           (reply.cacheable ? L"max-age=86400" : L"no-cache") +
+                                           L"\r\nAccess-Control-Allow-Origin: *";
                     ComPtr<ICoreWebView2WebResourceResponse> response;
                     if (environment_ && SUCCEEDED(environment_->CreateWebResourceResponse(
                                             stream.Get(), reply.status, reason(reply.status), headers.c_str(), &response)))

@@ -72,6 +72,8 @@ class Application
     void receive(const Json &request, WebView &from);
     void reply(WebView &to, const Json &id, Json result);
     void reply_error(WebView &to, const Json &id, const std::string &error);
+    // Sends a lookup's result, then records the word in the history unless params say otherwise.
+    void answer_lookup(WebView &from, const Json &id, const Json &params, Json result);
     // Ctrl+C+C lookup popup.
     void create_popup(HINSTANCE instance, const Json &settings);
     void apply_hotkey(const Json &settings);
@@ -122,7 +124,9 @@ class Application
     BilibiliTranslate bilibili_;
     Wiktionary wiktionary_;
     // Workers come last: they are destroyed (joined) first, before anything their jobs use.
-    Worker queries_{2};
+    // Each shown dictionary loads its article frame and resources at once; index reads are
+    // serialised by the library, decoding articles and archives is not.
+    Worker queries_{4};
     Worker imports_{1};
     Worker online_{3};
     // Created on first use; destroyed first, which stops running CLIs and waits for their threads

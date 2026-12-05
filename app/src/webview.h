@@ -22,6 +22,8 @@ struct ResourceReply
     int status = 404;
     std::string mime = "text/plain";
     std::string body;
+    // The browser may keep it (dictionary archive resources); otherwise it asks again every time.
+    bool cacheable = false;
 };
 
 class WebView
@@ -38,6 +40,8 @@ class WebView
     void set_visible(bool visible);
     /** Gives keyboard focus to the page (an activated host window does not pass it on by itself). */
     void focus();
+    /** Empties the browser's disk cache (shared by every view on the same data folder). */
+    void clear_cache();
     bool ready() const { return ready_; }
     std::function<void()> on_ready; // the page finished its first navigation
     void send(const Json &message);

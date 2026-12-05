@@ -5,7 +5,7 @@
 ```
 web/ (WebView2, https://app.dr-dict.local/index.html)
   │  chrome.webview.postMessage {id, method, params}  ⇄  {id, result|error} / {event}
-app/ Application ── Worker queries_(2 线程)：查询、联想、文章与资源
+app/ Application ── Worker queries_(4 线程)：查询、联想、文章与资源
   │               └─ Worker imports_(1 线程)：导入、重建索引、移除（写索引）
 engine/ Library ── index.db (SQLite WAL) + dictionaries.json / settings.json / history.json
           └─ Dictionary（MdictDictionary / StardictDictionary）只读打开原词典文件
@@ -23,6 +23,20 @@ engine/ Library ── index.db (SQLite WAL) + dictionaries.json / settings.json
 - `sources.json` 记录通过“添加文件夹”加入的文件夹。刷新时递归重扫这些文件夹，只加入新词典，不会动已移除的词典；单独再次添加某个文件则会恢复它。
 
 联想使用 `key >= ? AND key < ? || U+10FFFF` 的范围扫描；查询按 `key` 精确匹配，未命中时尝试英文原形。
+
+## 缓存
+
+主窗口和弹窗共用 `Library` 里的内存缓存（`dr/recent_cache.h`：定长循环队列，新条目占用最旧的槽位，读取不调整顺序；可另设字节上限，超出时从最旧的开始丢弃）：
+
+- 最近 100 次查询的结果（`Library::recent_lookups`），键含简繁设置与词典范围。
+- 这些查询的文章页（每部词典一页，最多 800 页、96 MB），键含主题、原/简/繁与繁体标准。
+- 资源（最多 2048 个、64 MB）：`.mdd` 内的按词典与路径缓存；词典旁的文件以大小与修改时间作键，编辑后立即生效。
+
+词典列表变化（启用、排序、改名、添加、移除）、重建索引、OpenCC 目录变化时清空缓存；`dictionaries.json` 被其他进程改写（大小或时间变了）也会察觉。计算前先读缓存代数，计算期间被清空的结果不写入。`settings.json` 与 `dictionaries.json` 解析后留在内存，每次只做一次 stat。
+
+命中缓存的查询与文章页直接在 UI 线程应答，不进工作线程排队；查询结果先回复页面，写历史记录随后在工作线程完成，再以 `history` 事件通知主窗口。`.mdd` 资源的响应带 `Cache-Control: max-age=86400`，由 WebView2 缓存；重建索引、恢复或导入词典后清空浏览器磁盘缓存。文章页与词典旁的文件仍为 `no-cache`。启动时在导入线程预先加载 OpenCC 并打开已启用的词典。
+
+`dr-dict-cli <数据目录> bench <轮数> <词>...` 在同一进程里重复“查询 + 全部文章页 + 页内资源”，用于对比冷、热耗时。
 
 ## 中文简繁
 

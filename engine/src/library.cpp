@@ -290,8 +290,11 @@ Json Library::default_settings()
 }
 void Library::set_opencc_dir(const fs::path &dir)
 {
-    std::lock_guard lock(mutex_);
-    chinese_ = std::make_shared<ChineseVariants>(dir);
+    {
+        std::lock_guard lock(mutex_);
+        chinese_ = std::make_shared<ChineseVariants>(dir);
+    }
+    forget_cached(false);
 }
 bool Library::chinese_available()
 {
@@ -312,14 +315,29 @@ std::vector<std::string> Library::chinese_variants(const std::string &word)
         return {};
     return chinese->expand(word, current.value("chineseVariant", std::string("t")));
 }
+std::optional<Library::FileStamp> Library::stamp(const fs::path &file)
+{
+    std::error_code ec;
+    auto time = fs::last_write_time(file, ec);
+    if (ec)
+        return std::nullopt;
+    auto size = fs::file_size(file, ec);
+    if (ec)
+        return std::nullopt;
+    return FileStamp{static_cast<int64_t>(time.time_since_epoch().count()), size};
+}
+
 Json Library::settings()
 {
     std::lock_guard lock(mutex_);
+    const auto path = root_ / "settings.json";
+    auto current = stamp(path);
+    if (settings_ && current == settings_stamp_)
+        return *settings_;
     auto result = default_settings();
     try
     {
-        auto path = root_ / "settings.json";
-        if (fs::exists(path))
+        if (current)
         {
             auto saved = Json::parse(read_file(path));
             // The window size is not user-configurable; older files must not pin a stale size.
@@ -336,7 +354,17 @@ Json Library::settings()
     if (result["translationProvider"] != "niutrans")
         result["translationProvider"] = "bilibili";
     result["bilibiliModel"] = BilibiliTranslate::normalize_model(result["bilibiliModel"].get<std::string>());
+    settings_ = result;
+    settings_stamp_ = current;
     return result;
+}
+void Library::store_settings(const Json &settings)
+{
+    const auto path = root_ / "settings.json";
+    write_atomic(path, settings.dump(2));
+    // Kept as written: two saves within the clock's resolution could leave the same stamp.
+    settings_ = settings;
+    settings_stamp_ = stamp(path);
 }
 Json Library::save_settings(const Json &patch)
 {
@@ -433,7 +461,7 @@ Json Library::save_settings(const Json &patch)
         current["scope"] = ids;
     }
     std::lock_guard lock(mutex_);
-    write_atomic(root_ / "settings.json", current.dump(2));
+    store_settings(current);
     return current;
 }
 
@@ -476,7 +504,7 @@ Json Library::set_background_image(const fs::path &source)
     current["backgroundImage"] = name;
     {
         std::lock_guard lock(mutex_);
-        write_atomic(root_ / "settings.json", current.dump(2));
+        store_settings(current);
     }
     if (!previous.empty() && previous != name)
         fs::remove(folder / previous, ec);
@@ -489,7 +517,7 @@ Json Library::clear_background_image()
     current["backgroundImage"] = "";
     {
         std::lock_guard lock(mutex_);
-        write_atomic(root_ / "settings.json", current.dump(2));
+        store_settings(current);
     }
     std::error_code ec;
     if (!previous.empty())
@@ -599,23 +627,45 @@ Json Library::clear_history()
 
 Json Library::load_entries()
 {
-    auto path = root_ / "dictionaries.json";
-    if (!fs::exists(path))
-        return Json::array();
+    const auto path = root_ / "dictionaries.json";
+    auto current = stamp(path);
+    if (entries_ && current == entries_stamp_)
+        return *entries_;
+    Json result = Json::array();
     try
     {
-        auto data = Json::parse(read_file(path));
-        if (data.is_object() && data.contains("dictionaries") && data["dictionaries"].is_array())
-            return data["dictionaries"];
+        if (current)
+        {
+            auto data = Json::parse(read_file(path));
+            if (data.is_object() && data.contains("dictionaries") && data["dictionaries"].is_array())
+                result = data["dictionaries"];
+        }
     }
     catch (const std::exception &)
     {
     }
-    return Json::array();
+    // Changed by someone else (another process with the same data folder): results may differ.
+    if (entries_)
+        forget_cached(true);
+    entries_ = result;
+    entries_stamp_ = current;
+    return result;
 }
 void Library::save_entries(const Json &list)
 {
-    write_atomic(root_ / "dictionaries.json", Json{{"version", 1}, {"dictionaries", list}}.dump(2));
+    const auto path = root_ / "dictionaries.json";
+    write_atomic(path, Json{{"version", 1}, {"dictionaries", list}}.dump(2));
+    entries_ = list;
+    entries_stamp_ = stamp(path);
+    // Enabled, ordered, renamed, added or removed dictionaries change what lookups return.
+    forget_cached(false);
+}
+void Library::forget_cached(bool resources)
+{
+    lookups_.clear();
+    pages_.clear();
+    if (resources)
+        resources_.clear();
 }
 Json Library::load_sources()
 {
@@ -691,13 +741,18 @@ Json Library::entry(const std::string &id)
 }
 std::shared_ptr<Dictionary> Library::open(const std::string &id)
 {
+    fs::path path;
+    {
+        std::lock_guard lock(mutex_);
+        if (auto it = open_.find(id); it != open_.end())
+            return it->second;
+        path = path8(entry(id).value("path", ""));
+    }
+    // Reading a large dictionary's block tables takes a while; settings, lists and other
+    // dictionaries stay available meanwhile. Two threads opening it at once keep the first.
+    std::shared_ptr<Dictionary> dict = open_dictionary(path);
     std::lock_guard lock(mutex_);
-    if (auto it = open_.find(id); it != open_.end())
-        return it->second;
-    auto meta = entry(id);
-    std::shared_ptr<Dictionary> dict = open_dictionary(path8(meta.value("path", "")));
-    open_[id] = dict;
-    return dict;
+    return open_.try_emplace(id, std::move(dict)).first->second;
 }
 int Library::number_for(sqlite3 *db, const std::string &id)
 {
@@ -784,6 +839,7 @@ Json Library::build(const fs::path &path, const std::string &id, const Progress 
         };
         dict->index(sink);
         exec(db, "COMMIT");
+        forget_cached(true);
         Json meta = {{"id", id},
                      {"path", utf8(path)},
                      {"format", dict->format()},
@@ -1076,6 +1132,7 @@ void Library::drop_index(const std::string &id)
         }
     }
     exec(database.db, "COMMIT");
+    forget_cached(true);
 }
 
 Json Library::update(const std::string &id, const Json &patch)
@@ -1215,9 +1272,73 @@ Json Library::suggest(const std::string &query, size_t limit, const std::vector<
     return result;
 }
 
+std::string Library::lookup_key(const Json &settings, const std::string &word, const std::vector<std::string> &scope)
+{
+    // Chinese variants widen a lookup; the scope narrows it.
+    std::string key = settings.value("chineseConversion", false) ? "1" : "0";
+    key += settings.value("chineseVariant", std::string()) + '\x1f';
+    for (auto &id : scope)
+        key += id + ',';
+    return key + '\x1f' + word;
+}
+std::string Library::page_key(const Json &settings, const std::string &id, const std::string &word,
+                              const std::string &theme, const std::string &script, const std::string &variant)
+{
+    // The traditional standard only matters when the page is shown in traditional characters.
+    std::string standard;
+    if (script == "t")
+        standard = valid_chinese_variant(variant) && variant != "all"
+                       ? variant
+                       : settings.value("traditionalVariant", std::string("t"));
+    return lookup_key(settings, word, {}) + '\x1f' + id + '\x1f' + theme + '\x1f' + script + '\x1f' + standard;
+}
+std::optional<Json> Library::cached_lookup(const std::string &word, const std::vector<std::string> &scope)
+{
+    std::string key;
+    {
+        // The settings as last read: no disk access on the caller's (UI) thread.
+        std::lock_guard lock(mutex_);
+        if (!settings_)
+            return std::nullopt;
+        key = lookup_key(*settings_, trim(word), scope);
+    }
+    return lookups_.get(key);
+}
+std::optional<std::string> Library::cached_article_page(const std::string &id, const std::string &word,
+                                                        const std::string &theme, const std::string &script,
+                                                        const std::string &variant)
+{
+    std::string key;
+    {
+        std::lock_guard lock(mutex_);
+        if (!settings_)
+            return std::nullopt;
+        key = page_key(*settings_, id, word, theme, script, variant);
+    }
+    return pages_.get(key);
+}
+void Library::warm_up()
+{
+    // Loads the OpenCC converters a Chinese lookup needs, if variant lookup is on.
+    chinese_variants("中文");
+    for (auto &[num, id] : enabled_numbers())
+        try
+        {
+            open(id);
+        }
+        catch (const std::exception &)
+        {
+        }
+}
+
 Json Library::lookup(const std::string &input, const std::vector<std::string> &scope)
 {
     auto word = trim(input);
+    // Read before anything the result depends on: a change meanwhile keeps it out of the cache.
+    const auto generation = lookups_.generation();
+    const auto key = lookup_key(settings(), word, scope);
+    if (auto hit = lookups_.get(key))
+        return *hit;
     auto order = enabled_numbers(scope);
     std::map<std::string, std::string> names;
     {
@@ -1281,6 +1402,7 @@ Json Library::lookup(const std::string &input, const std::vector<std::string> &s
     if (result["results"].empty())
         result["suggestions"] =
             suggest(word.substr(0, std::max<size_t>(1, word.size() > 3 ? word.size() - 1 : word.size())), 12, scope);
+    lookups_.put(key, result, generation);
     return result;
 }
 
@@ -1345,6 +1467,11 @@ std::vector<std::string> Library::articles(const std::string &id, const std::str
 std::string Library::article_page(const std::string &id, const std::string &word, const std::string &theme,
                                   const std::string &script, const std::string &variant)
 {
+    const auto generation = pages_.generation();
+    const auto current = settings();
+    const auto key = page_key(current, id, word, theme, script, variant);
+    if (auto hit = pages_.get(key))
+        return *hit;
     std::string body;
     int articles = 0;
     for (auto &text : this->articles(id, word))
@@ -1366,11 +1493,13 @@ std::string Library::article_page(const std::string &id, const std::string &word
         // Traditional: the standard picked in the header, else the default from the settings.
         auto standard = variant;
         if (!valid_chinese_variant(standard) || standard == "all")
-            standard = settings().value("traditionalVariant", std::string("t"));
+            standard = current.value("traditionalVariant", std::string("t"));
         if (chinese && chinese->available())
             body = chinese->convert_html(body, script, standard);
     }
-    return page(theme, body);
+    auto result = page(theme, body);
+    pages_.put(key, result, generation);
+    return result;
 }
 
 Json Library::brief(const std::string &input, size_t max_chars)
@@ -1433,8 +1562,22 @@ std::optional<Resource> Library::resource(const std::string &id, const std::stri
     std::error_code ec;
     auto folder = dict->resource_folder();
     auto local = folder / path8(path);
-    if (fs::is_regular_file(local, ec))
-        return Resource{mime_type(local), read_file(local)};
+    // Resources repeat across articles (style sheets, scripts, fonts, icons); keep the recent ones.
+    // A file's entry is named by its size and time, so editing it takes effect at once.
+    const auto generation = resources_.generation();
+    if (auto file = stamp(local); file && fs::is_regular_file(local, ec))
+    {
+        const auto key = "file\x1f" + utf8(local) + '\x1f' + std::to_string(file->time) + '\x1f' +
+                         std::to_string(file->size);
+        if (auto hit = resources_.get(key))
+            return hit;
+        Resource found{mime_type(local), read_file(local)};
+        resources_.put(key, found, generation);
+        return found;
+    }
+    const auto key = id + '\x1f' + lower_text(path);
+    if (auto hit = resources_.get(key))
+        return hit;
     int num = 0;
     for (int hop = 0; hop < 4; ++hop)
     {
@@ -1466,7 +1609,9 @@ std::optional<Resource> Library::resource(const std::string &id, const std::stri
             path = clean_resource_path(trim(to_utf8(data.substr(link.size()), "UTF-16LE")));
             continue;
         }
-        return Resource{mime_type(path8(path)), std::move(data)};
+        Resource found{mime_type(path8(path)), std::move(data), true};
+        resources_.put(key, found, generation);
+        return found;
     }
     return std::nullopt;
 }
